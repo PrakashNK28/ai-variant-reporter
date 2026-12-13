@@ -9,8 +9,8 @@ GENE_SPECIFIC_RULES = {
     "BRCA1": {
         "PVS1_note": "PVS1 applies at very strong level for LOF variants "
                      "in BRCA1 per ENIGMA VCEP 2022",
-        "PM2_threshold": 0.0001,  # BRCA1 uses stricter PM2 threshold
-        "PP2_applicable": False,  # BRCA1 VCEP does not use PP2
+        "pm2_threshold": 0.0001,  # BRCA1 uses stricter PM2 threshold
+        "pp2_applicable": False,  # BRCA1 VCEP does not use PP2
         "source": "ENIGMA VCEP BRCA1 guidelines, Genet Med 2022",
         "last_updated": "2022"
     },
@@ -18,8 +18,8 @@ GENE_SPECIFIC_RULES = {
     "BRCA2": {
         "PVS1_note": "PVS1 applies at very strong level for LOF variants "
                      "in BRCA2 per ENIGMA VCEP 2022",
-        "PM2_threshold": 0.0001,
-        "PP2_applicable": False,
+        "pm2_threshold": 0.0001,
+        "pp2_applicable": False,
         "source": "ENIGMA VCEP BRCA2 guidelines, Genet Med 2022",
         "last_updated": "2022"
     },
@@ -62,23 +62,29 @@ GENE_SPECIFIC_RULES = {
 }
 
 
+DEFAULT_PM2_THRESHOLD = 0.0001  # ClinGen SVI 2020 dominant-disorder level
+
+
 def get_gene_rule(gene_name):
     """
     Get gene-specific rules for a gene.
     Returns dict of modifications or empty dict if no specific rules.
+    Keys are returned lower-case so "PM2_threshold" and "pm2_threshold"
+    both work.
     """
-    return GENE_SPECIFIC_RULES.get(gene_name, {})
+    rule = GENE_SPECIFIC_RULES.get(gene_name, {})
+    return {k.lower(): v for k, v in rule.items()}
 
 
 def apply_gene_specific_pm2(gene_name, af):
     """
     Apply gene-specific PM2 threshold if available.
-    Falls back to standard 0.01 threshold.
+    Falls back to DEFAULT_PM2_THRESHOLD (0.0001).
     """
     rule = get_gene_rule(gene_name)
-    threshold = rule.get("pm2_threshold", 0.01)
+    threshold = rule.get("pm2_threshold", DEFAULT_PM2_THRESHOLD)
     if af is None:
         return True, f"Absent from gnomAD. PM2 applied (threshold: {threshold})"
     if af <= threshold:
-        return True, f"AF {af:.6f} ≤ {threshold} (gene-specific threshold). PM2 applied."
+        return True, f"AF {af:.6f} ≤ {threshold} (threshold for {gene_name or 'this gene'}). PM2 applied."
     return False, f"AF {af:.6f} exceeds gene-specific PM2 threshold {threshold}. PM2 not applied."

@@ -2,9 +2,9 @@
   "total": 10,
   "vep_success": 10,
   "gene_correct": 7,
-  "classification_exact": 3,
+  "classification_exact": 4,
   "classification_acceptable": 10,
-  "hgvs_populated": 6,
+  "hgvs_populated": 7,
   "acmg_table_present": 10,
   "evidence_panel_present": 10,
   "errors": 0,
@@ -22,7 +22,7 @@
       "total": 10
     },
     "hgvsc": {
-      "present": 6,
+      "present": 7,
       "total": 10
     },
     "hgvsp": {
@@ -34,7 +34,7 @@
       "total": 10
     },
     "clinvar": {
-      "present": 0,
+      "present": 2,
       "total": 10
     },
     "acmg_class": {

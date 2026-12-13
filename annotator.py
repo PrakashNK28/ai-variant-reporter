@@ -504,7 +504,7 @@ def build_acmg_criteria_table(variant, annotation, gnomad_af, clinvar):
                  if sift is not None else "SIFT N/A")
     poly_str  = (f"PolyPhen {polyphen:.3f} ({'damaging' if poly_dam else 'benign'})"
                  if polyphen is not None else "PolyPhen N/A")
-    revel_dam = revel is not None and _safe__safe_float(revel) >= 0.5
+    revel_dam = revel is not None and _safe_float(revel) >= 0.5
     revel_str = (f"REVEL {revel:.3f} ({'≥0.5 damaging' if revel_dam else '<0.5 not damaging'})"
                  if revel is not None else "REVEL not available (manual lookup required)")
     cadd_str  = (f"CADD phred {cadd:.1f} ({'≥15 potentially deleterious' if cadd and _safe_float(cadd) >= 15 else '<15 likely tolerated'})"
@@ -573,19 +573,19 @@ def build_acmg_criteria_table(variant, annotation, gnomad_af, clinvar):
         pass  # gene_specific_rules not available — pm1 stays False
 
     # ── PM2 — Absent/rare in population ──────────────────────────────────────
-    # Uses SAS AF preferentially per SpectralG design
-    if af is None:
-        pm2    = True
-        pm2_ev = f"Absent from gnomAD ({af_str}). PM2 applied."
-    elif _safe_float(af) < 0.0001:
-        pm2    = True
-        pm2_ev = f"Extremely rare ({af_str}). AF {_safe_float(af):.6f} < 0.0001. PM2 applied."
-    elif _safe_float(af) < 0.01:
-        pm2    = True
-        pm2_ev = f"Rare ({af_str}). AF {_safe_float(af):.5f} < 0.01. PM2 applied."
-    else:
+    # Uses SAS AF preferentially per SpectralG design.
+    # Default threshold 0.0001 (dominant-disorder level, ClinGen SVI 2020);
+    # gene-specific VCEP thresholds from gene_specific_rules override it.
+    # The old 1% cut-off was far too lenient and pushed common-ish variants
+    # towards pathogenic. For recessive genes a higher, gene-specific
+    # threshold may be justified — add it to gene_specific_rules.py.
+    try:
+        from gene_specific_rules import apply_gene_specific_pm2
+        pm2, pm2_ev = apply_gene_specific_pm2(gene, None if af is None else _safe_float(af))
+        pm2_ev = f"{pm2_ev} [{af_str}]"
+    except Exception as _pm2_err:
         pm2    = False
-        pm2_ev = f"AF {_safe_float(af):.5f} ({af_str}) exceeds rare threshold. PM2 not applied."
+        pm2_ev = f"PM2 could not be evaluated ({_pm2_err}). Not applied — manual review."
 
     # ── PM3 — In trans / zygosity note ───────────────────────────────────────
     pm3 = False
@@ -632,7 +632,7 @@ def build_acmg_criteria_table(variant, annotation, gnomad_af, clinvar):
     # Per Pejaver et al. 2022 (AJHG): REVEL ≥ 0.5 = PP3 supporting
     # Fallback: if REVEL unavailable, require BOTH SIFT deleterious AND PolyPhen damaging
     if revel is not None:
-        pp3 = _safe__safe_float(revel) >= 0.5
+        pp3 = _safe_float(revel) >= 0.5
         pp3_ev = (
             f"{revel_str} | {sift_str} | {poly_str} | {cadd_str}. "
             f"PP3 {'applied — REVEL ≥ 0.5 (Pejaver et al. 2022)' if pp3 else 'not applied — REVEL < 0.5'}. "
@@ -738,7 +738,7 @@ def build_acmg_criteria_table(variant, annotation, gnomad_af, clinvar):
 
     # ── BP4 — Both SIFT tolerated AND PolyPhen benign AND REVEL < 0.5 ────────
     if revel is not None:
-        bp4 = sift_tol and poly_ben and _safe__safe_float(revel) < 0.5
+        bp4 = sift_tol and poly_ben and _safe_float(revel) < 0.5
         bp4_ev = (
             f"{sift_str} | {poly_str} | {revel_str}. "
             f"BP4 {'applied — all three tools predict benign/tolerated' if bp4 else 'not applied — one or more tools do not support benign'}."
@@ -766,7 +766,7 @@ def build_acmg_criteria_table(variant, annotation, gnomad_af, clinvar):
         consequence == "missense_variant"
         and sift_tol
         and poly_ben
-        and (revel is None or _safe__safe_float(revel) < 0.3)
+        and (revel is None or _safe_float(revel) < 0.3)
         and not pp3  # only apply BP7 when PP3 is also not firing
     )
     bp7    = is_synonymous or is_conservative_missense
@@ -813,41 +813,112 @@ def build_acmg_criteria_table(variant, annotation, gnomad_af, clinvar):
 
 
 # ── COMBINE ACMG TABLE INTO CLASSIFICATION ────────────────────────────────────
+_STRENGTH_WORDS = {
+    # pathogenic side
+    ("P", "VERYSTRONG"): "PVS", ("P", "VERY_STRONG"): "PVS",
+    ("P", "STRONG"): "PS", ("P", "MODERATE"): "PM", ("P", "SUPPORTING"): "PP",
+    # benign side
+    ("B", "STANDALONE"): "BA", ("B", "STAND_ALONE"): "BA",
+    ("B", "STRONG"): "BS", ("B", "SUPPORTING"): "BP",
+}
+
+
+def _criterion_strength(c):
+    """
+    Strength bucket for one applied criterion: PVS, PS, PM, PP, BA, BS or BP
+    (None for non-ACMG flags such as BS4_POSSIBLE).
+
+    Priority:
+      1. explicit c["strength"]: a bucket ("PM") or a word ("Moderate")
+      2. a strength suffix in the code: PVS1_Moderate -> PM,
+         PP3_Strong -> PS, PM1_supporting -> PP, PM2_Supporting -> PP
+      3. the code prefix: PS3 -> PS
+    """
+    code = str(c.get("code", "")).upper()
+    side = "B" if code.startswith("B") else "P"
+
+    s = str(c.get("strength") or "").upper().replace(" ", "_").replace("-", "_")
+    if s in ("PVS", "PS", "PM", "PP", "BA", "BS", "BP"):
+        return s
+    if (side, s) in _STRENGTH_WORDS:
+        return _STRENGTH_WORDS[(side, s)]
+
+    base, _, suffix = code.partition("_")
+    if suffix:
+        if (side, suffix) in _STRENGTH_WORDS:
+            return _STRENGTH_WORDS[(side, suffix)]
+        return None  # unknown suffix (e.g. BS4_POSSIBLE) -> not counted
+
+    for prefix in ("PVS", "PS", "PM", "PP", "BA", "BS", "BP"):
+        if base.startswith(prefix):
+            return prefix
+    return None
+
+
 def combine_acmg_from_table(criteria_table):
     """
     Combine criteria into classification per Richards et al. 2015, Table 5.
     Returns (classification, confidence_level, evidence_list).
-    """
-    applied = {c["code"] for c in criteria_table
-               if c.get("applied") and c["code"] not in {"PP5","BP6"}}
 
-    pvs = "PVS1" in applied
-    ps  = len(applied & {"PS1","PS2","PS3","PS4"})
-    pm  = len(applied & {"PM1","PM2","PM3","PM4","PM5","PM6"})
-    pp  = len(applied & {"PP1","PP2","PP3","PP4"})
-    ba  = "BA1" in applied
-    bs  = len(applied & {"BS1","BS2","BS3","BS4"})
-    bp  = len(applied & {"BP1","BP2","BP3","BP4","BP5","BP7"})
+    Counts criteria by strength (so strength-modified criteria count at their
+    modified level). PP5 and BP6 are excluded (retired by ClinGen SVI).
+    BA1 is stand-alone benign. Otherwise, if both a pathogenic and a benign
+    rule are met, the result is VUS (Richards 2015: conflicting evidence).
+    A single benign criterion that meets no benign rule (e.g. PVS1+PM2+BS1)
+    does not trigger the conflict rule — the validator flags it for review.
+    """
+    applied = [c for c in criteria_table
+               if c.get("applied")
+               and str(c.get("code", "")).upper().split("_")[0] not in {"PP5", "BP6"}]
+    codes = sorted({c["code"] for c in applied})
+
+    n = {k: 0 for k in ("PVS", "PS", "PM", "PP", "BA", "BS", "BP")}
+    for c in applied:
+        s = _criterion_strength(c)
+        if s in n:
+            n[s] += 1
+    pvs, ps, pm, pp = n["PVS"], n["PS"], n["PM"], n["PP"]
+    ba, bs, bp      = n["BA"], n["BS"], n["BP"]
+
+    pathogenic = (
+        (pvs >= 1 and (ps >= 1 or pm >= 2 or (pm == 1 and pp == 1) or pp >= 2)) or
+        ps >= 2 or
+        (ps == 1 and (pm >= 3 or (pm == 2 and pp >= 2) or (pm == 1 and pp >= 4)))
+    )
+    likely_pathogenic = (
+        (pvs >= 1 and pm == 1) or
+        (ps == 1 and (1 <= pm <= 2 or pp >= 2)) or
+        pm >= 3 or
+        (pm == 2 and pp >= 2) or
+        (pm == 1 and pp >= 4)
+    )
+    benign        = ba >= 1 or bs >= 2
+    likely_benign = (bs == 1 and bp >= 1) or bp >= 2
+
+    path_side = pathogenic or likely_pathogenic
+    ben_side  = benign or likely_benign
 
     if ba:
+        # BA1 is stand-alone benign (Richards 2015; ClinGen SVI 2018).
+        # Genes on the SVI BA1 exception list (e.g. HFE p.Cys282Tyr) need
+        # manual review — the validator flags P+B conflicts.
         cls, conf = "Benign", "High"
-    elif ((pvs and ps >= 1) or (pvs and pm >= 2) or
-          (pvs and pm >= 1 and pp >= 1) or
-          (pvs and pp >= 2) or (ps >= 2)):
+    elif path_side and ben_side:
+        cls, conf = "VUS", "Conflicting"
+    elif pathogenic:
         cls, conf = "Pathogenic", "High"
-    elif ((pvs and pm == 1) or (ps == 1 and pm >= 3) or
-          (ps == 1 and pp >= 4) or (pm >= 3 and pp >= 2)):
+    elif likely_pathogenic:
         cls, conf = "Likely Pathogenic", "Moderate"
-    elif bs >= 2 or (bs == 1 and bp >= 1):
-        cls, conf = ("Benign" if bs >= 2 else "Likely Benign"), "Moderate"
-    elif bp >= 2:
+    elif benign:
+        cls, conf = "Benign", "Moderate"
+    elif likely_benign:
         cls, conf = "Likely Benign", "Moderate"
     else:
         cls  = "VUS"
-        n    = len(applied)
-        conf = "Moderate" if n >= 3 else "Limited" if n >= 1 else "Insufficient"
+        k    = len(codes)
+        conf = "Moderate" if k >= 3 else "Limited" if k >= 1 else "Insufficient"
 
-    return cls, conf, sorted(applied)
+    return cls, conf, codes
 
 
 # ── BUILD EVIDENCE PANEL ──────────────────────────────────────────────────────
@@ -1303,9 +1374,9 @@ def score_variant(v):
     # REVEL bonus
     revel = v.get("revel")
     try:
-        if revel is not None and _safe__safe_float(revel) >= 0.7:
+        if revel is not None and _safe_float(revel) >= 0.7:
             score += 2
-        elif revel is not None and _safe__safe_float(revel) >= 0.5:
+        elif revel is not None and _safe_float(revel) >= 0.5:
             score += 1
     except (TypeError,ValueError): pass
     cv = v.get("clinvar","").lower()
