@@ -56,6 +56,9 @@ GENE_SPECIFIC_RULES = {
                            "for HBB variants. Apply BA1 threshold carefully — "
                            "common variants in SAS may still cause disease in "
                            "homozygous state.",
+        # Recessive, high carrier frequency: a 1-5% AF is expected for
+        # pathogenic HBB alleles (e.g. c.20A>T sickle), so BS1 is not used.
+        "bs1_applicable": False,
         "source": "ACMG Hemoglobinopathy guidelines",
         "last_updated": "2023"
     },
@@ -63,6 +66,24 @@ GENE_SPECIFIC_RULES = {
 
 
 DEFAULT_PM2_THRESHOLD = 0.0001  # ClinGen SVI 2020 dominant-disorder level
+
+# Common pathogenic variants that must NOT get BA1 even though AF > 5%
+# (ClinGen SVI BA1 exception list, Ghosh et al. 2018, Hum Mutat).
+# Verify against the current list at clinicalgenome.org before adding more.
+BA1_EXCEPTIONS = {
+    ("HFE",  "c.845G>A"),   # p.Cys282Tyr
+    ("HFE",  "c.187C>G"),   # p.His63Asp
+    ("GJB2", "c.109G>A"),   # p.Val37Ile
+    ("BTD",  "c.1330G>C"),  # p.Asp444His
+}
+
+
+def is_ba1_exception(gene_name, hgvsc):
+    """True if (gene, c. notation) is on the BA1 exception list."""
+    if not gene_name or not hgvsc:
+        return False
+    c_only = hgvsc.split(":")[-1].strip()
+    return (gene_name, c_only) in BA1_EXCEPTIONS
 
 
 def get_gene_rule(gene_name):

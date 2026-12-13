@@ -663,7 +663,18 @@ def build_acmg_criteria_table(variant, annotation, gnomad_af, clinvar):
     ba1_sas = af_sas is not None and _safe_float(af_sas) > 0.05
     ba1_glb = af_glb is not None and _safe_float(af_glb) > 0.05
     ba1     = ba1_sas or ba1_glb
-    if ba1_sas:
+    _hgvsc_for_rules = variant.get("hgvsc") or annotation.get("hgvsc") or ""
+    try:
+        from gene_specific_rules import is_ba1_exception
+        _ba1_exempt = is_ba1_exception(gene, _hgvsc_for_rules)
+    except Exception:
+        _ba1_exempt = False
+    if ba1 and _ba1_exempt:
+        ba1    = False
+        ba1_ev = (f"AF ({af_str}) exceeds 5%, but {gene} {_hgvsc_for_rules} is on the "
+                  f"ClinGen SVI BA1 exception list (Ghosh 2018). BA1 not applied — "
+                  f"manual review required.")
+    elif ba1_sas:
         ba1_ev = (f"gnomAD SAS AF = {af_sas:.4f} ({af_sas*100:.2f}%) exceeds 5% BA1 threshold "
                   f"in South Asian population. BA1 applied — variant is common in Indian ancestry. "
                   f"Note: Global AF may be lower due to population stratification.")
@@ -677,7 +688,17 @@ def build_acmg_criteria_table(variant, annotation, gnomad_af, clinvar):
     bs1_sas = af_sas is not None and 0.01 < _safe_float(af_sas) <= 0.05
     bs1_glb = af_glb is not None and 0.01 < _safe_float(af_glb) <= 0.05
     bs1     = bs1_sas or bs1_glb
-    if bs1_sas:
+    try:
+        from gene_specific_rules import get_gene_rule as _ggr
+        _bs1_ok = _ggr(gene).get("bs1_applicable", True)
+    except Exception:
+        _bs1_ok = True
+    if bs1 and not _bs1_ok:
+        bs1    = False
+        bs1_ev = (f"AF ({af_str}) is in the 1-5% range, but BS1 is not used for {gene} "
+                  f"(recessive gene with high carrier frequency; see gene_specific_rules). "
+                  f"Not applied.")
+    elif bs1_sas:
         bs1_ev = (f"gnomAD SAS AF = {af_sas:.4f} ({af_sas*100:.2f}%) in 1-5% range. "
                   f"BS1 applied — relatively common in South Asian population.")
     elif bs1_glb:

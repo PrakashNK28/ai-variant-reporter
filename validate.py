@@ -43,14 +43,15 @@ TEST_VARIANTS = [
      "note":"CFTR variant — expected VUS without functional data"},
 
     # HBB — sickle cell variant (rs334)
-    {"chrom":"11","pos":5246956,"ref":"A","alt":"T",
+    {"chrom":"11","pos":5227002,"ref":"T","alt":"A",  # rs334, GRCh38
      "gene":"HBB","expected":"pathogenic_or_lp",
      "note":"HBB p.Glu7Val — sickle cell disease variant, ClinVar Pathogenic"},
 
     # BRCA2 — known pathogenic frameshift
-    {"chrom":"13","pos":32315474,"ref":"AAAC","alt":"A",
+    # BRCA2 c.5946del (6174delT, rs80359550), GRCh38
+    {"chrom":"13","pos":32340300,"ref":"GT","alt":"G",
      "gene":"BRCA2","expected":"pathogenic_or_lp",
-     "note":"BRCA2 frameshift — ClinVar Pathogenic"},
+     "note":"BRCA2 c.5946del p.Ser1982fs (6174delT) — ClinVar Pathogenic"},
 
     # MLH1 — Lynch syndrome variant
     {"chrom":"3","pos":37006994,"ref":"C","alt":"T",
@@ -58,15 +59,13 @@ TEST_VARIANTS = [
      "note":"MLH1 splice variant — Lynch syndrome"},
 
     # PTEN — known pathogenic nonsense
-    # PTEN correct position (rs121909218 — known pathogenic nonsense)
-    {"chrom":"10","pos":89692904,"ref":"C","alt":"T",
+    {"chrom":"10","pos":87933147,"ref":"C","alt":"T",  # rs121909224 c.388C>T, GRCh38
      "gene":"PTEN","expected":"pathogenic_or_lp",
      "note":"PTEN R130X — Cowden syndrome, ClinVar Pathogenic"},
 
-    # APC correct position (rs121913333)
-    {"chrom":"5","pos":112073576,"ref":"G","alt":"T",
+    {"chrom":"5","pos":112839942,"ref":"C","alt":"T",  # rs121913332 c.4348C>T p.R1450*, GRCh38
      "gene":"APC","expected":"pathogenic_or_lp",
-     "note":"APC nonsense — FAP, ClinVar Pathogenic"},
+     "note":"APC p.Arg1450Ter — FAP, ClinVar Pathogenic"},
 
     # Common benign SNP — rs1799971 (OPRM1)
     {"chrom":"6","pos":154039662,"ref":"A","alt":"G",
