@@ -409,7 +409,7 @@ def build_single_variant_card(v, index, styles):
 
     # Format REVEL and CADD for display (GAP 4+5)
     revel_display = (
-        f"{revel:.3f} ({'≥0.5 damaging' if revel >= 0.5 else '<0.5 not damaging'})"
+        f"{revel:.3f} ({'≥0.644 PP3 range' if revel >= 0.644 else '≤0.290 BP4 range' if revel <= 0.290 else 'indeterminate'})"
         if revel is not None else "Not available"
     )
     cadd_display = (
@@ -469,7 +469,7 @@ def build_single_variant_card(v, index, styles):
     notes = [
         "<b>Note on PP5:</b> PP5 not applied per ACMG 2023 (Biesecker & Harrison). "
         "ClinVar data documented for reference only. "
-        "<b>PP3:</b> REVEL-primary (Pejaver et al. 2022 — threshold ≥0.5 for supporting)."
+        "<b>PP3:</b> REVEL-primary (Pejaver et al. 2022 — ≥0.644 Supporting, ≥0.773 Moderate, ≥0.932 Strong)."
     ]
     if is_common:
         notes.append(
@@ -729,7 +729,7 @@ def build_recommendations_methods(variants, clinical_info, report_text, styles):
         f"Population frequencies: gnomAD v4.1 — South Asian (SAS) subpopulation "
         f"prioritised for Indian patients. SAS homozygote count extracted for BS2 criterion. "
         f"Computational scores: REVEL and CADD phred fetched from MyVariant.info (hg38). "
-        f"PP3 REVEL-primary: threshold ≥0.5 for supporting strength (Pejaver et al. 2022, AJHG). "
+        f"PP3 REVEL-primary: ≥0.644 Supporting, ≥0.773 Moderate, ≥0.932 Strong (Pejaver et al. 2022, AJHG). "
         f"Classification framework: ACMG/AMP 2015 (Richards et al., Genet Med 2015) + "
         f"2023 updates (Biesecker & Harrison) + ACGS Best Practice Guidelines v4.1 (2024). "
         f"PP5 not applied per ACMG 2023 guidance. "

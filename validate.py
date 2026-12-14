@@ -33,9 +33,11 @@ TEST_VARIANTS = [
      "note":"BRCA1 frameshift — ClinVar Pathogenic"},
 
     # TP53 — known pathogenic missense (R175H)
-    {"chrom":"17","pos":7674220,"ref":"C","alt":"T",
+    # c.524G>A p.Arg175His, rs28934578, GRCh38 17:7675088 C>T (ClinVar VCV000012374).
+    # (17:7674220 used before is c.743G>A p.Arg248Gln.)
+    {"chrom":"17","pos":7675088,"ref":"C","alt":"T",
      "gene":"TP53","expected":"pathogenic_or_lp",
-     "note":"TP53 missense c.524G>A — ClinVar Pathogenic/Li-Fraumeni"},
+     "note":"TP53 R175H c.524G>A — ClinVar Pathogenic/Li-Fraumeni"},
 
     # CFTR — known pathogenic missense (F508del region)
     {"chrom":"7","pos":117548628,"ref":"A","alt":"G",
@@ -292,8 +294,8 @@ def run_validation():
     if vep_success < total:
         print(f"  - VEP failed for {total-vep_success} variants "
               f"(fell back to Ensembl Overlap for gene name)")
-    print("  - gnomAD SAS extraction depends on VEP colocated_variants data "
-          "(not always returned)")
+    print("  - gnomAD AF read from gnomAD v4.1 API; falls back to VEP "
+          "colocated_variants only if the API is unreachable")
     print("  - PS1, PM1, PM5, PP1, PP4 cannot be evaluated computationally "
           "(require manual curation)")
     print("  - Functional study data (PS3/BS3) not available computationally")

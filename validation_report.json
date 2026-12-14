@@ -30,11 +30,11 @@
       "total": 10
     },
     "gnomad_af": {
-      "present": 4,
+      "present": 10,
       "total": 10
     },
     "clinvar": {
-      "present": 6,
+      "present": 10,
       "total": 10
     },
     "acmg_class": {
