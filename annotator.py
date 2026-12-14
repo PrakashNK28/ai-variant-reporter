@@ -1,9 +1,19 @@
 # annotator.py
-# SpectralG — Clinical Variant Annotator v2.2
+# SpectralG — Clinical Variant Annotator v2.3
 # Research-grade: full ACMG table, HGVS notation, evidence panel, gnomAD SAS
 #
 # Framework: ACMG/AMP 2015 (Richards et al., Genet Med 2015)
 # PP5/BP6 NOT applied per ACMG 2023 (Biesecker & Harrison)
+#
+# v2.3 changes vs v2.2:
+#   - PM2 applied at Supporting strength (PM2_Supporting, ClinGen SVI 2020);
+#     rarity judged on max(SAS, global, grpmax) AF
+#   - gnomAD AF read directly from gnomAD v4.1 GraphQL with left-normalised
+#     IDs (indels and SNVs missing from VEP colocated_variants); VEP is the
+#     fallback only when the API is unreachable
+#   - PP3/BP4 use Pejaver 2022 calibrated REVEL thresholds with strength levels
+#   - ClinVar significance from the exact-allele Variation ID (E-utilities),
+#     not rsID-level colocated variants
 #
 # v2.2 changes vs v2.1:
 #   - GAP 1: filter_rare_variants() now returns (rare, common) — common variants
@@ -40,7 +50,7 @@ except ImportError:
 
 load_dotenv(dotenv_path=Path.home() / ".env", override=True)
 
-SPECTRALG_VERSION = "v2.2"
+SPECTRALG_VERSION = "v2.3"
 
 
 # ── SAFE SCALAR EXTRACTION ────────────────────────────────────────────────────
@@ -136,8 +146,7 @@ def fetch_myvariant_scores(chrom, pos, ref, alt):
     Fetch REVEL and CADD phred scores from MyVariant.info.
     These are not reliably returned by Ensembl VEP REST API.
 
-    REVEL threshold for PP3 (supporting): ≥ 0.5  (Pejaver et al. 2022)
-    REVEL threshold for PP3 (moderate):   ≥ 0.7  (ClinGen SVI)
+    REVEL thresholds (Pejaver et al. 2022, calibrated): see REVEL_PP3 / REVEL_BP4.
     CADD threshold widely cited:          ≥ 15   (Kircher et al. 2014)
 
     Returns dict: {revel, cadd_phred} — values may be None if unavailable.
@@ -375,7 +384,339 @@ def extract_clinvar(vep_data):
     return "Unknown"
 
 
+# ── LEFT-NORMALISATION (GRCh38) ───────────────────────────────────────────────
+# gnomAD variant IDs and ClinVar SPDIs only match when indels are written the
+# same way. VCFs often carry right-shifted or padded indels (e.g. GJB2 c.35del
+# as 13:20189551 CC>C, gnomAD 13-20189546-AC-A), so both sides are put into
+# minimal, left-aligned VCF form using the Ensembl reference sequence.
+_seq_cache = {}
+
+
+def _ref_seq(chrom, start, end):
+    """GRCh38 reference bases chrom:start-end (1-based, inclusive), or None."""
+    key = (str(chrom), start, end)
+    if key in _seq_cache:
+        return _seq_cache[key]
+    seq = None
+    for attempt in range(3):
+        try:
+            r = requests.get(
+                f"https://rest.ensembl.org/sequence/region/human/{chrom}:{start}..{end}:1",
+                headers={"Content-Type": "text/plain"}, timeout=15)
+            if r.ok:
+                seq = r.text.strip().upper()
+                break
+            if r.status_code == 429:
+                time.sleep(2 * (attempt + 1))
+                continue
+            break
+        except Exception as e:
+            print(f"Ensembl sequence error {chrom}:{start}-{end}: {e}")
+            time.sleep(1)
+    _seq_cache[key] = seq
+    return seq
+
+
+def normalize_variant(chrom, pos, ref, alt):
+    """
+    Return (pos, ref, alt) in minimal, left-aligned VCF form (GRCh38).
+    SNVs/MNVs are only trimmed; indels are left-shifted through repeats and
+    given an anchor base. Returns the trimmed input if the reference cannot
+    be fetched. ref/alt may be empty strings (SPDI-style input).
+    """
+    chrom = str(chrom).replace("chr", "")
+    ref, alt, pos = str(ref).upper(), str(alt).upper(), int(pos)
+    # trim shared suffix, then shared prefix
+    while ref and alt and ref[-1] == alt[-1]:
+        ref, alt = ref[:-1], alt[:-1]
+    while ref and alt and ref[0] == alt[0]:
+        ref, alt, pos = ref[1:], alt[1:], pos + 1
+    if ref and alt:
+        return pos, ref, alt                     # SNV / MNV / complex
+    if not ref and not alt:
+        return pos, ref, alt                     # no change (malformed)
+    # Pure indel of `s`; it starts at `pos` (deletion) or is inserted before `pos`.
+    s = ref or alt
+    is_del = bool(ref)
+    window = 200
+    while True:
+        lo = max(1, pos - window)
+        up = _ref_seq(chrom, lo, pos - 1) if pos > 1 else ""
+        if up is None:
+            return pos, ref, alt                 # cannot normalise offline
+        i = len(up) - 1
+        while i >= 0 and up[i] == s[-1]:
+            s = up[i] + s[:-1]
+            pos -= 1
+            i -= 1
+        if i >= 0 or lo == 1:
+            break
+        window *= 4                              # repeat longer than window
+    anchor_seq = _ref_seq(chrom, pos - 1, pos - 1)
+    if not anchor_seq:
+        return pos, (s if is_del else ""), ("" if is_del else s)
+    anchor = anchor_seq[-1]
+    return (pos - 1, anchor + s, anchor) if is_del else (pos - 1, anchor, anchor + s)
+
+
+# ── DIRECT gnomAD v4.1 LOOKUP (GraphQL) ───────────────────────────────────────
+# VEP colocated_variants often lacks indels and some SNVs, and its AFs can come
+# from older gnomAD releases (HBB c.20A>T: 1.27% via VEP vs 0.27% in v4.1).
+# The direct v4.1 value (exome + genome combined) is preferred; VEP is the
+# fallback only when the gnomAD API cannot be reached.
+GNOMAD_API = "https://gnomad.broadinstitute.org/api"
+_GNOMAD_Q = """query($id:String!){variant(variantId:$id, dataset:gnomad_r4){variant_id
+ exome{ac an homozygote_count populations{id ac an homozygote_count}}
+ genome{ac an homozygote_count populations{id ac an homozygote_count}}}}"""
+_GNOMAD_GRPMAX_EXCLUDE = {"ami", "asj", "fin", "mid", "remaining"}
+gnomad_cache = {}
+
+
+def fetch_gnomad_v41(chrom, pos, ref, alt, max_attempts=5):
+    """
+    Look up one allele in gnomAD v4.1 (dataset gnomad_r4).
+    Returns a gnomad_af dict (same keys as extract_gnomad_af, plus more),
+    a dict with found=False if the allele is absent from gnomAD, or None if
+    the API could not be queried (network error / persistent rate limit).
+    """
+    chrom = str(chrom).replace("chr", "").upper()
+    if chrom in ("M", "MT"):
+        return None                              # gnomad_r4 has no mtDNA
+    npos, nref, nalt = normalize_variant(chrom, pos, ref, alt)
+    if not nref or not nalt:
+        return None                              # could not normalise
+    vid = f"{chrom}-{npos}-{nref}-{nalt}"
+    if vid in gnomad_cache:
+        return gnomad_cache[vid]
+
+    payload = None
+    for attempt in range(max_attempts):
+        try:
+            r = requests.post(GNOMAD_API, json={"query": _GNOMAD_Q,
+                                                "variables": {"id": vid}}, timeout=60)
+            if r.ok and r.text.lstrip().startswith("{"):
+                payload = r.json()
+                break
+            print(f"gnomAD API HTTP {r.status_code} for {vid} — retry {attempt + 1}")
+        except Exception as e:
+            print(f"gnomAD API error for {vid}: {e} — retry {attempt + 1}")
+        time.sleep(10 * (attempt + 1))           # API rate limit back-off
+    if payload is None:
+        return None
+
+    v = (payload.get("data") or {}).get("variant")
+    if not v:
+        errs = " ".join(str(e.get("message", "")) for e in payload.get("errors", []))
+        if "not found" in errs.lower():
+            res = {"global": None, "south_asian": None, "display": None,
+                   "sas_homozygotes": 0, "global_homozygotes": 0,
+                   "found": False, "gnomad_id": vid,
+                   "source": "gnomAD v4.1 GraphQL — allele absent"}
+            gnomad_cache[vid] = res
+            return res
+        print(f"gnomAD API error for {vid}: {errs[:200]}")
+        return None
+
+    ac = an = hom = 0
+    pops = {}
+    for part in ("exome", "genome"):
+        d = v.get(part)
+        if not d:
+            continue
+        ac += d.get("ac") or 0
+        an += d.get("an") or 0
+        hom += d.get("homozygote_count") or 0
+        for p in d.get("populations") or []:
+            pid = p.get("id", "")
+            if "_" in pid or ":" in pid or pid in ("XX", "XY"):
+                continue
+            a = pops.setdefault(pid, [0, 0, 0])
+            a[0] += p.get("ac") or 0
+            a[1] += p.get("an") or 0
+            a[2] += p.get("homozygote_count") or 0
+    pop_af = {k: (a[0] / a[1] if a[1] else None) for k, a in pops.items()}
+    grpmax = max(((k, f) for k, f in pop_af.items()
+                  if f is not None and k not in _GNOMAD_GRPMAX_EXCLUDE),
+                 key=lambda x: x[1], default=(None, None))
+    glb = ac / an if an else None
+    sas = pop_af.get("sas")
+    res = {
+        "global":             glb,
+        "south_asian":        sas,
+        "display":            sas if sas is not None else glb,
+        "source":             "gnomAD v4.1 GraphQL (exome+genome)",
+        "sas_homozygotes":    pops.get("sas", [0, 0, 0])[2],
+        "global_homozygotes": hom,
+        "ac": ac, "an": an,
+        "grpmax_population":  grpmax[0],
+        "grpmax_af":          grpmax[1],
+        "found":              True,
+        "gnomad_id":          vid,
+    }
+    gnomad_cache[vid] = res
+    return res
+
+
+def resolve_gnomad_af(chrom, pos, ref, alt, vep_data=None):
+    """Direct gnomAD v4.1 first; VEP colocated_variants only if the API fails."""
+    direct = fetch_gnomad_v41(chrom, pos, ref, alt)
+    if direct is not None:
+        print(f"gnomAD v4.1 {direct.get('gnomad_id')}: "
+              f"{'AF=' + format(direct['global'], '.6g') if direct.get('found') else 'absent'}")
+        return direct
+    vep_af = extract_gnomad_af(vep_data) if vep_data else None
+    if vep_af is not None:
+        vep_af["source"] = "VEP colocated_variants (gnomAD API unavailable)"
+    return vep_af
+
+
+# ── EXACT-ALLELE CLINVAR LOOKUP (NCBI E-utilities) ────────────────────────────
+# VEP colocated_variants report clin_sig per rsID, which mixes in every allele
+# at that rsID (APC rs121913332 gave "uncertain, likely benign, pathogenic").
+# Here each candidate ClinVar record's SPDI is normalised and matched to the
+# query allele, so only the exact Variation ID is used.
+EUTILS = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/"
+clinvar_cache = {}
+
+
+def _eutils_get(endpoint, params):
+    api_key = os.getenv("NCBI_API_KEY", "")
+    if api_key:
+        params = {**params, "api_key": api_key}
+    for attempt in range(4):
+        try:
+            r = requests.get(f"{EUTILS}{endpoint}", params=params, timeout=20)
+            if r.ok:
+                time.sleep(0.12 if api_key else 0.35)   # NCBI 10/s or 3/s
+                return r.json()
+            if r.status_code == 429:
+                time.sleep(1.5 * (attempt + 1))
+                continue
+            return None
+        except Exception as e:
+            print(f"E-utilities {endpoint} error: {e}")
+            time.sleep(1)
+    return None
+
+
+def _clinvar_esearch(term, retmax=100):
+    d = _eutils_get("esearch.fcgi", {"db": "clinvar", "term": term,
+                                     "retmax": retmax, "retmode": "json"})
+    if d is None:
+        return None
+    return d.get("esearchresult", {}).get("idlist", [])
+
+
+def _spdi_to_vcf(spdi):
+    """'NC_000013.11:20189545:CCCCCC:CCCCC' -> (pos1, del, ins) or None."""
+    try:
+        _acc, p0, d, i = spdi.split(":")
+        return int(p0) + 1, d, i
+    except (ValueError, AttributeError):
+        return None
+
+
+def lookup_clinvar_exact(chrom, pos, ref, alt, rsid=None):
+    """
+    Exact-allele ClinVar lookup.
+    Returns a dict {significance, review_status, variation_id, accession, title}
+    when the allele has its own ClinVar record; {"significance": None, ...}
+    when ClinVar was searched and has no record for this allele; None when
+    E-utilities could not be reached.
+    """
+    chrom = str(chrom).replace("chr", "")
+    target = (chrom,) + normalize_variant(chrom, pos, ref, alt)
+    if target in clinvar_cache:
+        return clinvar_cache[target]
+
+    ids, searched = [], False
+    if rsid and str(rsid).lower().startswith("rs"):
+        got = _clinvar_esearch(f"{rsid}[RS]")
+        if got is not None:
+            searched = True
+            ids += got
+    span = max(len(str(ref)), len(str(alt)))
+    got = _clinvar_esearch(f"{chrom}[chr] AND {target[1] - 1}:{int(pos) + span + 1}[chrpos38]")
+    if got is not None:
+        searched = True
+        ids += got
+    if not searched:
+        return None
+    ids = list(dict.fromkeys(ids))
+
+    match = None
+    for k in range(0, len(ids), 100):
+        d = _eutils_get("esummary.fcgi", {"db": "clinvar", "id": ",".join(ids[k:k + 100]),
+                                          "retmode": "json"})
+        if d is None:
+            return None
+        res = d.get("result", {})
+        for uid in res.get("uids", []):
+            rec = res.get(uid, {})
+            vset = rec.get("variation_set") or []
+            if len(vset) != 1:                   # haplotypes / compound records
+                continue
+            conv = _spdi_to_vcf(vset[0].get("canonical_spdi", ""))
+            if not conv:
+                continue
+            cpos, cdel, cins = conv
+            if len(cdel) == len(cins) == len(target[2]) == len(target[3]) and cpos == target[1]:
+                cand = (chrom, cpos, cdel, cins)   # SNV/MNV: no fetch needed
+            elif len(cdel) == len(cins) or (len(target[2]) == len(target[3])):
+                continue                          # SNV vs indel: cannot match
+            else:
+                cand = (chrom,) + normalize_variant(chrom, cpos, cdel, cins)
+            if cand == target:
+                match = (uid, rec)
+                break
+        if match:
+            break
+
+    if not match:
+        out = {"significance": None, "review_status": None, "variation_id": None,
+               "accession": None, "title": None}
+        clinvar_cache[target] = out
+        return out
+
+    uid, rec = match
+    gc = rec.get("germline_classification") or {}
+    sig = gc.get("description") if isinstance(gc, dict) else None
+    if not sig:                                   # older esummary layout
+        cs = rec.get("clinical_significance")
+        sig = cs.get("description") if isinstance(cs, dict) else cs
+    out = {"significance":  sig or "Not provided",
+           "review_status": (gc.get("review_status") if isinstance(gc, dict) else None),
+           "variation_id":  uid,
+           "accession":     rec.get("accession"),
+           "title":         rec.get("title")}
+    clinvar_cache[target] = out
+    return out
+
+
+def resolve_clinvar(chrom, pos, ref, alt, rsid=None, vep_data=None):
+    """
+    ClinVar significance for this exact allele.
+    Returns (significance_string, detail_dict_or_None).
+    Falls back to the rsID-level VEP / old direct lookup, clearly labelled,
+    only when E-utilities cannot be reached.
+    """
+    exact = lookup_clinvar_exact(chrom, pos, ref, alt, rsid)
+    if exact is not None:
+        if exact.get("significance"):
+            print(f"✅ ClinVar exact allele VCV {exact['variation_id']}: {exact['significance']}")
+            return exact["significance"], exact
+        return "Not reported in ClinVar (exact allele)", exact
+    fallback = extract_clinvar(vep_data) if vep_data else "Unknown"
+    if fallback == "Unknown":
+        fallback = lookup_clinvar_direct(chrom, pos, ref, alt, rsid)
+    if fallback != "Unknown":
+        fallback = f"{fallback} (rsID-level, may include other alleles)"
+    return fallback, None
+
+
 # ── DIRECT CLINVAR LOOKUP — chrpos38 + rsID strategy (GAP 13) ────────────────
+# Legacy, position-level lookup: kept for structural variants and as the
+# fallback when the exact-allele lookup cannot reach E-utilities.
 def _fetch_clinvar_summary(clinvar_id, base, api_key):
     """Fetch and parse a single ClinVar esummary record."""
     try:
@@ -388,6 +729,9 @@ def _fetch_clinvar_summary(clinvar_id, base, api_key):
         result = r2.json().get("result", {}).get(clinvar_id, {})
         if not result:
             return "Unknown"
+        gc = result.get("germline_classification") or {}
+        if isinstance(gc, dict) and gc.get("description"):
+            return gc["description"]
         sig = result.get("clinical_significance", {})
         if isinstance(sig, dict):
             return sig.get("description", "Unknown")
@@ -460,6 +804,42 @@ def lookup_clinvar_direct(chrom, pos, ref, alt, rsid=None):
     return "Unknown"
 
 
+# ── REVEL CALIBRATED THRESHOLDS (Pejaver et al. 2022, AJHG 109:2163) ─────────
+REVEL_PP3 = {"Strong": 0.932, "Moderate": 0.773, "Supporting": 0.644}
+REVEL_BP4 = {"Strong": 0.016, "Moderate": 0.183, "Supporting": 0.290}  # capped at Strong
+
+
+def revel_pp3_strength(revel):
+    """PP3 strength for a REVEL score, or None if below Supporting."""
+    r = _safe_float(revel)
+    if r is None:
+        return None
+    for strength in ("Strong", "Moderate", "Supporting"):
+        if r >= REVEL_PP3[strength]:
+            return strength
+    return None
+
+
+def revel_bp4_strength(revel):
+    """BP4 strength for a REVEL score, or None if above Supporting."""
+    r = _safe_float(revel)
+    if r is None:
+        return None
+    for strength in ("Strong", "Moderate", "Supporting"):
+        if r <= REVEL_BP4[strength]:
+            return strength
+    return None
+
+
+def revel_band_label(revel):
+    p, b = revel_pp3_strength(revel), revel_bp4_strength(revel)
+    if p:
+        return f"PP3_{p} range, Pejaver 2022"
+    if b:
+        return f"BP4_{b} range, Pejaver 2022"
+    return "indeterminate 0.290-0.644, Pejaver 2022"
+
+
 # ── BUILD FULL ACMG CRITERIA TABLE ────────────────────────────────────────────
 def build_acmg_criteria_table(variant, annotation, gnomad_af, clinvar):
     """
@@ -490,6 +870,11 @@ def build_acmg_criteria_table(variant, annotation, gnomad_af, clinvar):
         af      = af_sas if af_sas is not None else af_glb
         af_str  = (f"gnomAD SAS: {af_sas if af_sas is not None else 'N/A'} | "
                    f"gnomAD Global: {af_glb if af_glb is not None else 'N/A'}")
+        if gnomad_af.get("found") is False:
+            af_str = f"Absent from gnomAD v4.1 ({gnomad_af.get('gnomad_id')})"
+        elif gnomad_af.get("source"):
+            af_str += f" | source: {gnomad_af['source']}"
+
     elif gnomad_af is not None:
         af     = _safe_float(gnomad_af)
         af_str = f"gnomAD AF: {af:.6f}" if af is not None else "gnomAD AF: not parseable"
@@ -504,8 +889,9 @@ def build_acmg_criteria_table(variant, annotation, gnomad_af, clinvar):
                  if sift is not None else "SIFT N/A")
     poly_str  = (f"PolyPhen {polyphen:.3f} ({'damaging' if poly_dam else 'benign'})"
                  if polyphen is not None else "PolyPhen N/A")
-    revel_dam = revel is not None and _safe_float(revel) >= 0.5
-    revel_str = (f"REVEL {revel:.3f} ({'≥0.5 damaging' if revel_dam else '<0.5 not damaging'})"
+    revel_pp3 = revel_pp3_strength(revel)
+    revel_bp4 = revel_bp4_strength(revel)
+    revel_str = (f"REVEL {_safe_float(revel):.3f} ({revel_band_label(revel)})"
                  if revel is not None else "REVEL not available (manual lookup required)")
     cadd_str  = (f"CADD phred {cadd:.1f} ({'≥15 potentially deleterious' if cadd and _safe_float(cadd) >= 15 else '<15 likely tolerated'})"
                  if cadd is not None else "CADD not available")
@@ -579,10 +965,20 @@ def build_acmg_criteria_table(variant, annotation, gnomad_af, clinvar):
     # The old 1% cut-off was far too lenient and pushed common-ish variants
     # towards pathogenic. For recessive genes a higher, gene-specific
     # threshold may be justified — add it to gene_specific_rules.py.
+    # Strength: Supporting (ClinGen SVI 2020 PM2 recommendation, PM2_Supporting).
+    # Rarity is judged on the highest of SAS, global and grpmax AF, so a
+    # variant that is rare in SAS but common elsewhere does not get PM2.
+    pm2_afs = [x for x in (_safe_float(af_sas), _safe_float(af_glb),
+                           _safe_float(gnomad_af.get("grpmax_af")) if isinstance(gnomad_af, dict) else None)
+               if x is not None]
+    if not isinstance(gnomad_af, dict) and af is not None:
+        pm2_afs.append(_safe_float(af))
+    pm2_af = max(pm2_afs) if pm2_afs else None
     try:
         from gene_specific_rules import apply_gene_specific_pm2
-        pm2, pm2_ev = apply_gene_specific_pm2(gene, None if af is None else _safe_float(af))
-        pm2_ev = f"{pm2_ev} [{af_str}]"
+        pm2, pm2_ev = apply_gene_specific_pm2(gene, pm2_af)
+        pm2_ev = (f"{pm2_ev} PM2 used at Supporting strength (PM2_Supporting, "
+                  f"ClinGen SVI 2020). [{af_str}]")
     except Exception as _pm2_err:
         pm2    = False
         pm2_ev = f"PM2 could not be evaluated ({_pm2_err}). Not applied — manual review."
@@ -628,15 +1024,29 @@ def build_acmg_criteria_table(variant, annotation, gnomad_af, clinvar):
         f"Gene '{gene}' not in curated disease gene list or not missense. PP2 not applied."
     )
 
-    # ── PP3 — REVEL-primary (GAP 4) ──────────────────────────────────────────
-    # Per Pejaver et al. 2022 (AJHG): REVEL ≥ 0.5 = PP3 supporting
-    # Fallback: if REVEL unavailable, require BOTH SIFT deleterious AND PolyPhen damaging
+    # ── PP3 — REVEL-primary, calibrated (Pejaver et al. 2022, AJHG) ──────────
+    # REVEL ≥ 0.644 Supporting, ≥ 0.773 Moderate, ≥ 0.932 Strong.
+    # 0.290 < REVEL < 0.644 is indeterminate: neither PP3 nor BP4.
+    # Fallback: if REVEL unavailable, require BOTH SIFT deleterious AND PolyPhen
+    # damaging (uncalibrated, Supporting only).
+    pp3_strength = "Supporting"
     if revel is not None:
-        pp3 = _safe_float(revel) >= 0.5
+        pp3 = revel_pp3 is not None
+        if pp3:
+            pp3_strength = revel_pp3
+        cap_note = ""
+        if pp3 and pm1 and pp3_strength == "Strong":
+            # Pejaver 2022: PP3 + PM1 together must not exceed Strong.
+            pp3_strength = "Moderate"
+            cap_note = (" Capped at Moderate because PM1 is also applied "
+                        "(PM1 + PP3 ≤ Strong, Pejaver 2022).")
         pp3_ev = (
             f"{revel_str} | {sift_str} | {poly_str} | {cadd_str}. "
-            f"PP3 {'applied — REVEL ≥ 0.5 (Pejaver et al. 2022)' if pp3 else 'not applied — REVEL < 0.5'}. "
-            f"REVEL is the primary computational evidence tool per ClinGen SVI guidance."
+            + (f"PP3 applied at {pp3_strength} strength — REVEL ≥ "
+               f"{REVEL_PP3[revel_pp3]} (Pejaver et al. 2022 calibrated thresholds).{cap_note}"
+               if pp3 else
+               f"PP3 not applied — REVEL < {REVEL_PP3['Supporting']} (Pejaver et al. 2022). ")
+            + " REVEL is the primary computational evidence tool per ClinGen SVI guidance."
         )
     else:
         # Fallback without REVEL: both SIFT AND PolyPhen must agree
@@ -757,12 +1167,20 @@ def build_acmg_criteria_table(variant, annotation, gnomad_af, clinvar):
     bp3    = False
     bp3_ev = "Repeat region annotation not available from VEP alone. BP3 not applied."
 
-    # ── BP4 — Both SIFT tolerated AND PolyPhen benign AND REVEL < 0.5 ────────
+    # ── BP4 — REVEL calibrated (Pejaver et al. 2022) ─────────────────────────
+    # REVEL ≤ 0.290 Supporting, ≤ 0.183 Moderate, ≤ 0.016 Strong (BP4 capped
+    # at Strong). Fallback without REVEL: SIFT tolerated + PolyPhen benign.
+    bp4_strength = "Supporting"
     if revel is not None:
-        bp4 = sift_tol and poly_ben and _safe_float(revel) < 0.5
+        bp4 = revel_bp4 is not None
+        if bp4:
+            bp4_strength = revel_bp4
         bp4_ev = (
-            f"{sift_str} | {poly_str} | {revel_str}. "
-            f"BP4 {'applied — all three tools predict benign/tolerated' if bp4 else 'not applied — one or more tools do not support benign'}."
+            f"{revel_str} | {sift_str} | {poly_str}. "
+            + (f"BP4 applied at {bp4_strength} strength — REVEL ≤ {REVEL_BP4[revel_bp4]} "
+               f"(Pejaver et al. 2022 calibrated thresholds)."
+               if bp4 else
+               f"BP4 not applied — REVEL > {REVEL_BP4['Supporting']} (Pejaver et al. 2022).")
         )
     else:
         bp4 = sift_tol and poly_ben
@@ -808,14 +1226,16 @@ def build_acmg_criteria_table(variant, annotation, gnomad_af, clinvar):
         {"code":"PS3", "weight":"Strong Pathogenic",       "applied":ps3, "evidence":ps3_ev},
         {"code":"PS4", "weight":"Strong Pathogenic",       "applied":ps4, "evidence":ps4_ev},
         {"code":"PM1", "weight":"Moderate Pathogenic",     "applied":pm1, "evidence":pm1_ev},
-        {"code":"PM2", "weight":"Moderate Pathogenic",     "applied":pm2, "evidence":pm2_ev},
+        {"code":"PM2", "weight":"Supporting Pathogenic (PM2_Supporting)", "strength":"Supporting",
+         "applied":pm2, "evidence":pm2_ev},
         {"code":"PM3", "weight":"Moderate Pathogenic",     "applied":pm3, "evidence":pm3_ev},
         {"code":"PM4", "weight":"Moderate Pathogenic",     "applied":pm4, "evidence":pm4_ev},
         {"code":"PM5", "weight":"Moderate Pathogenic",     "applied":pm5, "evidence":pm5_ev},
         {"code":"PM6", "weight":"Moderate Pathogenic",     "applied":pm6, "evidence":pm6_ev},
         {"code":"PP1", "weight":"Supporting Pathogenic",   "applied":pp1, "evidence":pp1_ev},
         {"code":"PP2", "weight":"Supporting Pathogenic",   "applied":pp2, "evidence":pp2_ev},
-        {"code":"PP3", "weight":"Supporting Pathogenic",   "applied":pp3, "evidence":pp3_ev},
+        {"code":"PP3", "weight":f"{pp3_strength} Pathogenic" + (f" (PP3_{pp3_strength})" if pp3_strength != "Supporting" else ""),
+         "strength":pp3_strength, "applied":pp3, "evidence":pp3_ev},
         {"code":"PP4", "weight":"Supporting Pathogenic",   "applied":pp4, "evidence":pp4_ev},
         {"code":"PP5", "weight":"NOT APPLIED (ACMG 2023)", "applied":pp5, "evidence":pp5_ev},
         {"code":"BA1", "weight":"Stand-alone Benign",      "applied":ba1, "evidence":ba1_ev},
@@ -826,7 +1246,8 @@ def build_acmg_criteria_table(variant, annotation, gnomad_af, clinvar):
         {"code":"BP1", "weight":"Supporting Benign",       "applied":bp1, "evidence":bp1_ev},
         {"code":"BP2", "weight":"Supporting Benign",       "applied":bp2, "evidence":bp2_ev},
         {"code":"BP3", "weight":"Supporting Benign",       "applied":bp3, "evidence":bp3_ev},
-        {"code":"BP4", "weight":"Supporting Benign",       "applied":bp4, "evidence":bp4_ev},
+        {"code":"BP4", "weight":f"{bp4_strength} Benign" + (f" (BP4_{bp4_strength})" if bp4_strength != "Supporting" else ""),
+         "strength":bp4_strength, "applied":bp4, "evidence":bp4_ev},
         {"code":"BP5", "weight":"Supporting Benign",       "applied":bp5, "evidence":bp5_ev},
         {"code":"BP6", "weight":"NOT APPLIED (ACMG 2023)", "applied":bp6, "evidence":bp6_ev},
         {"code":"BP7", "weight":"Supporting Benign",       "applied":bp7, "evidence":bp7_ev},
@@ -908,6 +1329,9 @@ def combine_acmg_from_table(criteria_table):
     )
     likely_pathogenic = (
         (pvs >= 1 and pm == 1) or
+        # ClinGen SVI 2020 PM2 recommendation: PVS1 + PM2_Supporting is
+        # sufficient for Likely Pathogenic (Bayesian 8 + 1 = 9 points).
+        (pvs >= 1 and pp >= 1) or
         (ps == 1 and (1 <= pm <= 2 or pp >= 2)) or
         pm >= 3 or
         (pm == 2 and pp >= 2) or
@@ -976,7 +1400,7 @@ def build_evidence_panel(variant, annotation, gnomad_af, clinvar):
                  if sift is not None else "Not available")
     poly_str  = (f"{polyphen:.3f} ({'Probably Damaging ≥0.85' if polyphen >= 0.85 else 'Not Damaging <0.85'})"
                  if polyphen is not None else "Not available")
-    revel_str = (f"{revel:.3f} ({'≥0.5 damaging' if revel >= 0.5 else '<0.5 not damaging'})"
+    revel_str = (f"{revel:.3f} ({revel_band_label(revel)})"
                  if revel is not None else "Not available — manual lookup recommended at dbnsfp.genetics.utah.edu")
     cadd_str  = (f"{cadd:.1f} ({'≥15 potentially deleterious' if cadd >= 15 else '<15 likely tolerated'})"
                  if cadd is not None else "Not available")
@@ -1016,7 +1440,12 @@ def build_evidence_panel(variant, annotation, gnomad_af, clinvar):
         "Population Data": (
             f"gnomAD SAS: {sas_str} | gnomAD Global: {glb_str} | "
             f"{hom_str} | "
-            f"South Asian frequency prioritised for Indian patients per SpectralG design."
+            + (f"grpmax ({gnomad_af.get('grpmax_population')}): {gnomad_af['grpmax_af']:.6f} | "
+               if isinstance(gnomad_af, dict) and gnomad_af.get("grpmax_af") is not None else "")
+            + (f"Absent from gnomAD v4.1 ({gnomad_af.get('gnomad_id')}) | "
+               if isinstance(gnomad_af, dict) and gnomad_af.get("found") is False else "")
+            + (f"Source: {gnomad_af.get('source')} | " if isinstance(gnomad_af, dict) else "")
+            + "South Asian frequency prioritised for Indian patients per SpectralG design."
         ),
         "Predicted Consequence": (
             f"Gene: {gene} | rsID: {rsid} | Consequence: {consequence} | "
@@ -1026,12 +1455,16 @@ def build_evidence_panel(variant, annotation, gnomad_af, clinvar):
         "Computational Evidence": (
             f"SIFT: {sift_str} | PolyPhen-2: {poly_str} | "
             f"REVEL: {revel_str} | CADD phred: {cadd_str} | "
-            "PP3 applied when REVEL ≥ 0.5 (Pejaver et al. 2022 / ClinGen SVI). "
-            "BP4 applied when SIFT tolerated + PolyPhen benign + REVEL < 0.5."
+            "PP3 by REVEL (Pejaver et al. 2022): ≥0.644 Supporting, ≥0.773 Moderate, "
+            "≥0.932 Strong. BP4: ≤0.290 Supporting, ≤0.183 Moderate, ≤0.016 Strong. "
+            "SIFT+PolyPhen used only when REVEL is unavailable."
         ),
         "ClinVar Significance": (
             f"{clinvar} | "
-            "Documented for reference only. PP5 NOT applied per ACMG 2023 guidance. "
+            + (f"ClinVar {variant['clinvar_detail']['accession']} "
+               f"({variant['clinvar_detail'].get('review_status') or 'review status n/a'}), exact allele | "
+               if (variant.get("clinvar_detail") or {}).get("accession") else "")
+            + "Documented for reference only. PP5 NOT applied per ACMG 2023 guidance. "
             "ClinVar assertion does not count as independent pathogenic evidence."
         ),
         "Segregation Data": (
@@ -1039,7 +1472,7 @@ def build_evidence_panel(variant, annotation, gnomad_af, clinvar):
             "De novo confirmation would apply PS2 (Strong Pathogenic evidence)."
         ),
         "Previously Reported": (
-            "ClinVar colocated variant data used where available from VEP response. "
+            "ClinVar exact-allele record (NCBI E-utilities) used where available. "
             "Manual PubMed literature review recommended for comprehensive assessment."
         ),
         "Functional Studies": (
@@ -1101,14 +1534,20 @@ def annotate_variant(variant):
             "hgvsp": "Not available (VEP failed)"
         }
         zygosity = zygosity_from_genotype(variant.get("genotype"), chrom)
-        gnomad_af = None
-        clinvar   = lookup_clinvar_direct(chrom, pos, ref, alt, rsid)
+        is_sv_input = bool((variant.get("info_fields") or {}).get("SVTYPE")) or alt.startswith("<")
+        if is_sv_input:
+            gnomad_af = None
+            clinvar, clinvar_detail = lookup_clinvar_direct(chrom, pos, ref, alt, rsid), None
+        else:
+            gnomad_af = resolve_gnomad_af(chrom, pos, ref, alt)
+            clinvar, clinvar_detail = resolve_clinvar(chrom, pos, ref, alt, rsid)
         variant.update({
             "annotation": annotation, "gene": gene_name,
             "hgvsc": "Not available (VEP failed)",
             "hgvsp": "Not available (VEP failed)",
             "refseq_id": "", "rsid": rsid,
-            "gnomad_af": None, "clinvar": clinvar,
+            "gnomad_af": gnomad_af, "clinvar": clinvar,
+            "clinvar_detail": clinvar_detail,
             "vep_status": "failed", "zygosity": zygosity
         })
 
@@ -1254,13 +1693,10 @@ def annotate_variant(variant):
             "polyphen": polyphen_score,
             "hgvsc": hgvsc, "hgvsp": hgvsp,
         }
-        gnomad_af = extract_gnomad_af(vep_data)
-        clinvar   = extract_clinvar(vep_data)
-
-        # GAP 13: direct ClinVar fallback if VEP returned nothing
-        if clinvar == "Unknown":
-            print(f"ClinVar not in VEP → direct NCBI lookup chr{chrom}:{pos} rsID={rsid}")
-            clinvar = lookup_clinvar_direct(chrom, pos, ref, alt, rsid)
+        # gnomAD v4.1 direct (VEP colocated_variants only as fallback) and
+        # exact-allele ClinVar Variation ID (rsID-level VEP data only as fallback)
+        gnomad_af = resolve_gnomad_af(chrom, pos, ref, alt, vep_data)
+        clinvar, clinvar_detail = resolve_clinvar(chrom, pos, ref, alt, rsid, vep_data)
 
         zygosity = zygosity_from_genotype(variant.get("genotype"), chrom)
         variant.update({
@@ -1268,6 +1704,7 @@ def annotate_variant(variant):
             "hgvsc": hgvsc, "hgvsp": hgvsp,
             "refseq_id": refseq_id, "rsid": rsid,
             "gnomad_af": gnomad_af, "clinvar": clinvar,
+            "clinvar_detail": clinvar_detail,
             "vep_status": "success", "zygosity": zygosity
         })
 
@@ -1392,12 +1829,12 @@ def score_variant(v):
         if ann.get("polyphen") is not None and _safe_float(ann["polyphen"]) >= 0.85:
             score += 2
     except (TypeError,ValueError): pass
-    # REVEL bonus
+    # REVEL bonus (Pejaver 2022 bands)
     revel = v.get("revel")
     try:
-        if revel is not None and _safe_float(revel) >= 0.7:
+        if revel is not None and _safe_float(revel) >= REVEL_PP3["Moderate"]:
             score += 2
-        elif revel is not None and _safe_float(revel) >= 0.5:
+        elif revel is not None and _safe_float(revel) >= REVEL_PP3["Supporting"]:
             score += 1
     except (TypeError,ValueError): pass
     cv = v.get("clinvar","").lower()
